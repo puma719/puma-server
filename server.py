@@ -1,7 +1,7 @@
 """Puma UP — сервер бота: приём оплаты Telegram Stars (XTR).
 Только стандартная библиотека Python 3.9+. Запуск:  BOT_TOKEN=... python3 server.py
 """
-import hashlib, hmac, json, math, os, re, secrets, sqlite3, threading, time, urllib.error, urllib.parse, urllib.request
+import base64, hashlib, hmac, json, math, os, re, secrets, sqlite3, threading, time, urllib.error, urllib.parse, urllib.request, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import fair  # честная игра: тот же файл игроки используют для проверки (см. fair.py и GET /fair.py)
@@ -35,7 +35,8 @@ CREATE TABLE IF NOT EXISTS promo_codes(code TEXT PRIMARY KEY, min_dep INTEGER NO
                                        reward INTEGER NOT NULL, max_uses INTEGER NOT NULL, uses INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS promo_used(user_id INTEGER, code TEXT, ts INTEGER, PRIMARY KEY(user_id, code));
 CREATE TABLE IF NOT EXISTS raffle_joins(raffle_id TEXT, cycle INTEGER, user_id INTEGER, ts INTEGER, PRIMARY KEY(raffle_id, cycle, user_id));
-CREATE TABLE IF NOT EXISTS nft_deposits(dep_key TEXT PRIMARY KEY, user_id INTEGER, name TEXT, base_name TEXT, num INTEGER, model TEXT, ts INTEGER);
+CREATE TABLE IF NOT EXISTS nft_deposits(dep_key TEXT PRIMARY KEY, user_id INTEGER, name TEXT, base_name TEXT, num INTEGER, model TEXT, ts INTEGER,
+                                        collection_name TEXT, model_name TEXT, media_url TEXT, price REAL, price_ts INTEGER);
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS feed(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, name TEXT, item TEXT, ts INTEGER);
 CREATE TABLE IF NOT EXISTS mp_rounds(id INTEGER PRIMARY KEY AUTOINCREMENT, game TEXT, x REAL, ts INTEGER);
@@ -63,6 +64,33 @@ CREATE TABLE IF NOT EXISTS fair_rounds(game TEXT NOT NULL, round INTEGER NOT NUL
                                        commit_hash TEXT NOT NULL, x REAL NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY(game, round));
 """)
 db.commit()
+# Каталог моделей подарков: одна строка на пару (коллекция, модель). Тут лежат картинка/анимация модели и рыночная цена (флор).
+# gift_media хранит сами файлы в базе (на Railway файловая система между деплоями не сохраняется, а база лежит на томе).
+# tg_* — идентификаторы Telegram, которые помогают найти модель при обновлении цены и докачать картинку.
+db.executescript("""
+CREATE TABLE IF NOT EXISTS gift_media(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, ctype TEXT NOT NULL, data BLOB NOT NULL, ts INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS gift_models(collection_name TEXT NOT NULL, model_name TEXT NOT NULL, media_id INTEGER, thumb_id INTEGER,
+                                       tg_gift_id INTEGER, tg_model_id INTEGER, tg_file_id TEXT, tg_thumb_id TEXT,
+                                       price REAL, price_src TEXT, price_ts INTEGER, ts INTEGER NOT NULL,
+                                       PRIMARY KEY(collection_name, model_name));
+""")
+
+
+def migrate_gifts():
+    """Старая база (до каталога моделей) получает новые колонки; повторный запуск ничего не меняет.
+    Прежние подарки: название коллекции = base_name, модель = model."""
+    have = {r[1] for r in db.execute("PRAGMA table_info(nft_deposits)")}
+    for col, typ in (("collection_name", "TEXT"), ("model_name", "TEXT"), ("media_url", "TEXT"), ("price", "REAL"), ("price_ts", "INTEGER")):
+        if col not in have:
+            db.execute(f"ALTER TABLE nft_deposits ADD COLUMN {col} {typ}")
+    db.execute("UPDATE nft_deposits SET collection_name=COALESCE(NULLIF(base_name,''), NULLIF(name,''), 'NFT') "
+               "WHERE collection_name IS NULL OR collection_name=''")
+    db.execute("UPDATE nft_deposits SET model_name=COALESCE(model,'') WHERE model_name IS NULL")
+    db.execute("INSERT OR IGNORE INTO gift_models(collection_name,model_name,ts) SELECT DISTINCT collection_name, model_name, ? FROM nft_deposits", (int(time.time()),))
+    db.commit()
+
+
+migrate_gifts()
 
 
 def seed_promos():
@@ -458,11 +486,220 @@ def deposit_account():
     return os.environ.get("NFT_ACCOUNT", "").strip() or kv_get("biz_username")
 
 
-def nft_list(user_id):
+# ---------- Каталог моделей подарков: картинка/анимация и рыночная цена ----------
+# Любой подарок хранится с точной коллекцией (collection_name), моделью (model_name) и файлом модели (media_url).
+# Номер, фон и узор не нужны: цена и картинка зависят только от пары (коллекция, модель).
+MEDIA_MAX = 2 * 1024 * 1024  # самый большой файл модели, который принимаем и храним
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "").strip().rstrip("/")
+if not PUBLIC_URL and os.environ.get("RAILWAY_PUBLIC_DOMAIN"):
+    PUBLIC_URL = "https://" + os.environ["RAILWAY_PUBLIC_DOMAIN"].strip()
+# Период обхода воркера подарков, секунд (по умолчанию 30 минут). Цены по этому же периоду приносит юзербот (PRICE_INTERVAL).
+GIFT_WORKER_INTERVAL = max(60, int(os.environ.get("GIFT_WORKER_INTERVAL", "1800") or 1800))
+
+
+def media_path(media_id):
+    return f"/api/gift-media/{int(media_id)}" if media_id else None
+
+
+def media_abs(path):
+    """Путь к файлу модели → полный URL, если известен публичный адрес сервера; иначе путь как есть (приложение добавит свой API_URL)."""
+    return PUBLIC_URL + path if path and path.startswith("/") and PUBLIC_URL else path
+
+
+def _model_key(collection, model):
+    return str(collection or "").strip()[:80], str(model or "").strip()[:80]
+
+
+def _prepare_media(data):
+    """Файл модели → (вид, content-type, байты) для хранения, либо None. Тип определяется по содержимому, а не по расширению.
+    .tgs — это gzip-архив с Lottie-анимацией: браузеру отдаём сразу распакованный JSON."""
+    if not data or len(data) > MEDIA_MAX:
+        return None
+    if data[:2] == b"\x1f\x8b":
+        try:
+            d = zlib.decompressobj(31)
+            raw = d.decompress(data, 4 * MEDIA_MAX)
+            if d.unconsumed_tail:
+                return None  # слишком сильно раздувается при распаковке
+            json.loads(raw)
+        except Exception:
+            return None
+        return "lottie", "application/json", raw
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image", "image/webp", data
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image", "image/png", data
+    if data[:3] == b"\xff\xd8\xff":
+        return "image", "image/jpeg", data
+    if data[:4] == b"\x1a\x45\xdf\xa3":
+        return "video", "video/webm", data
+    if data[:1] == b"{":
+        try:
+            if "layers" in json.loads(data):
+                return "lottie", "application/json", data
+        except Exception:
+            pass
+    return None
+
+
+def save_model_media(collection, model, data=None, thumb=None):
+    """Сохраняет файл модели (анимацию или картинку) и статичное превью. Уже сохранённое не перезаписывается.
+    В подарки этой модели записывается media_url. Возвращает True, если что-то добавлено."""
+    col, mod = _model_key(collection, model)
+    m = _prepare_media(data) if data else None
+    t = _prepare_media(thumb) if thumb else None
+    if t and t[0] != "image":
+        t = None
+    if not (m or t):
+        return False
+    now = int(time.time())
+    added = False
     with _db_lock:
-        rows = db.execute("SELECT name,base_name,num,model,ts FROM nft_deposits WHERE user_id=? ORDER BY ts DESC LIMIT 100",
-                          (user_id,)).fetchall()
-    return [{"name": n, "base": b, "num": k, "model": m, "ts": t} for n, b, k, m, t in rows]
+        db.execute("INSERT OR IGNORE INTO gift_models(collection_name,model_name,ts) VALUES(?,?,?)", (col, mod, now))
+        mid, tid = db.execute("SELECT media_id,thumb_id FROM gift_models WHERE collection_name=? AND model_name=?", (col, mod)).fetchone()
+        if m and not mid:
+            mid = db.execute("INSERT INTO gift_media(kind,ctype,data,ts) VALUES(?,?,?,?)", (m[0], m[1], m[2], now)).lastrowid
+            added = True
+        if t and not tid:
+            tid = db.execute("INSERT INTO gift_media(kind,ctype,data,ts) VALUES(?,?,?,?)", (t[0], t[1], t[2], now)).lastrowid
+            added = True
+        if added:
+            db.execute("UPDATE gift_models SET media_id=?, thumb_id=? WHERE collection_name=? AND model_name=?", (mid, tid, col, mod))
+            db.execute("UPDATE nft_deposits SET media_url=? WHERE collection_name=? AND model_name=?", (media_path(mid or tid), col, mod))
+            db.commit()
+    if added:
+        print("GIFT MEDIA:", col, "/", mod or "-", (m or t)[0], flush=True)
+    return added
+
+
+def ensure_gift_model(collection, model, gift_id=None, model_id=None, file_id=None, thumb_file_id=None):
+    """Запись модели в каталоге (создаётся при первом появлении) + идентификаторы Telegram, если они известны.
+    Возвращает (media_id, thumb_id, price, price_ts) — что о модели уже известно."""
+    col, mod = _model_key(collection, model)
+
+    def num(v):
+        try:
+            return int(v)
+        except Exception:
+            return None
+    with _db_lock:
+        db.execute("INSERT OR IGNORE INTO gift_models(collection_name,model_name,ts) VALUES(?,?,?)", (col, mod, int(time.time())))
+        db.execute("UPDATE gift_models SET tg_gift_id=COALESCE(?,tg_gift_id), tg_model_id=COALESCE(?,tg_model_id), "
+                   "tg_file_id=COALESCE(?,tg_file_id), tg_thumb_id=COALESCE(?,tg_thumb_id) WHERE collection_name=? AND model_name=?",
+                   (num(gift_id), num(model_id), str(file_id)[:200] if file_id else None,
+                    str(thumb_file_id)[:200] if thumb_file_id else None, col, mod))
+        row = db.execute("SELECT media_id,thumb_id,price,price_ts FROM gift_models WHERE collection_name=? AND model_name=?", (col, mod)).fetchone()
+        db.commit()
+    return row
+
+
+def apply_prices(items):
+    """Флоры от юзербота: [{collection, model, price (в ⭐), src: 'model'|'collection'}]. Обновляет цену в каталоге и у ВСЕХ подарков
+    этой модели в базе. Возвращает число обновлённых моделей."""
+    now = int(time.time())
+    done = 0
+    with _db_lock:
+        for it in items or []:
+            try:
+                col, mod = _model_key(it.get("collection"), it.get("model"))
+                price = round(float(it.get("price")), 2)
+                src = "model" if it.get("src") == "model" else "collection"
+            except Exception:
+                continue
+            if not col or not 0 < price < 1e9:  # NaN и inf тоже отсекаются
+                continue
+            row = db.execute("SELECT price_src,price_ts FROM gift_models WHERE collection_name=? AND model_name=?", (col, mod)).fetchone()
+            if row is None:
+                continue  # неизвестную пару не создаём: каталог пополняется только реальными подарками
+            if src == "collection" and row[0] == "model" and row[1] and now - row[1] < 7 * 86400:
+                continue  # у модели сейчас нет лотов: лучше её последний флор, чем флор всей коллекции
+            db.execute("UPDATE gift_models SET price=?, price_src=?, price_ts=? WHERE collection_name=? AND model_name=?", (price, src, now, col, mod))
+            db.execute("UPDATE nft_deposits SET price=?, price_ts=? WHERE collection_name=? AND model_name=?", (price, now, col, mod))
+            done += 1
+        db.commit()
+    return done
+
+
+def gift_pairs():
+    """Какие модели нужно оценить: список для юзербота. Идентификаторы Telegram ускоряют поиск, но необязательны."""
+    with _db_lock:
+        rows = db.execute("SELECT collection_name,model_name,tg_gift_id,tg_model_id FROM gift_models WHERE collection_name<>'' ORDER BY collection_name,model_name").fetchall()
+    return [{"collection": c, "model": m, "gift_id": g, "model_doc_id": d} for c, m, g, d in rows]
+
+
+def gift_stats():
+    with _db_lock:
+        total, priced, last = db.execute("SELECT COUNT(*), COUNT(price), MAX(price_ts) FROM gift_models").fetchone()
+    return {"models": total, "priced": priced, "price_ts": last}
+
+
+def tg_download(file_id, timeout=20):
+    """Скачивает файл через Bot API. Возвращает байты (формат определяется по содержимому)."""
+    info = tg_api("getFile", {"file_id": file_id}, timeout=timeout)["result"]
+    req = urllib.request.Request(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{info['file_path']}")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read(MEDIA_MAX + 1)
+
+
+def fetch_model_media(collection, model):
+    """Докачивает через Bot API анимацию и превью модели по сохранённым file_id. Возвращает True, если что-то сохранилось."""
+    col, mod = _model_key(collection, model)
+    with _db_lock:
+        row = db.execute("SELECT tg_file_id,tg_thumb_id,media_id,thumb_id FROM gift_models WHERE collection_name=? AND model_name=?", (col, mod)).fetchone()
+    if not row:
+        return False
+    fid, tid, mid, thid = row
+    data = thumb = None
+    if fid and not mid:
+        try:
+            data = tg_download(fid)
+        except Exception as e:
+            print("gift media error:", col, mod, repr(e), flush=True)
+    if tid and not thid:
+        try:
+            thumb = tg_download(tid)
+        except Exception as e:
+            print("gift thumb error:", col, mod, repr(e), flush=True)
+    return save_model_media(col, mod, data, thumb)
+
+
+def nft_list(user_id):
+    """Подарки игрока: точная модель, её картинка/анимация и актуальная рыночная цена (⭐). Поля name/base/num/model оставлены для старых клиентов."""
+    with _db_lock:
+        rows = db.execute(
+            "SELECT d.name,d.base_name,d.num,d.model,d.ts,d.collection_name,d.model_name,d.media_url,d.price,d.price_ts,"
+            "g.media_id,g.thumb_id,m.kind,g.price,g.price_ts "
+            "FROM nft_deposits d LEFT JOIN gift_models g ON g.collection_name=d.collection_name AND g.model_name=d.model_name "
+            "LEFT JOIN gift_media m ON m.id=g.media_id WHERE d.user_id=? ORDER BY d.ts DESC LIMIT 100", (user_id,)).fetchall()
+    out = []
+    for n, b, k, m, t, col, mod, url, price, pts, mid, tid, kind, cprice, cpts in rows:
+        if price is None:  # на случай, если цена уже появилась в каталоге, а у подарка ещё не записана
+            price, pts = cprice, cpts
+        out.append({"name": n, "base": b, "num": k, "model": m, "ts": t,
+                    "collection_name": col or b or n, "model_name": mod if mod is not None else (m or ""),
+                    "media_url": media_abs(url or media_path(mid or tid)), "media_type": kind or ("image" if (url or tid) else None),
+                    "thumb_url": media_abs(media_path(tid)), "price": price, "price_ts": pts})
+    return out
+
+
+def gift_worker():
+    """Фоновый воркер подарков, раз в GIFT_WORKER_INTERVAL (по умолчанию 30 минут):
+    докачивает недостающие картинки моделей и следит, что цены обновляются.
+    Сами цены приносит юзербот (userbot.py): только у обычного аккаунта есть доступ к маркету подарков Telegram."""
+    while True:
+        try:
+            with _db_lock:
+                todo = db.execute("SELECT collection_name,model_name FROM gift_models WHERE tg_file_id IS NOT NULL AND (media_id IS NULL OR thumb_id IS NULL) LIMIT 30").fetchall()
+            for c, m in todo:
+                fetch_model_media(c, m)
+            st = gift_stats()
+            age = int(time.time()) - (st["price_ts"] or 0)
+            if st["models"] and (not st["price_ts"] or age > 2 * GIFT_WORKER_INTERVAL + 300):
+                print(f"GIFT PRICES STALE: цены {st['priced']}/{st['models']} моделей, обновлялись "
+                      f"{'никогда' if not st['price_ts'] else str(age // 60) + ' мин назад'}. Запущен ли userbot.py?", flush=True)
+        except Exception as e:
+            print("gift worker error:", repr(e), flush=True)
+        time.sleep(GIFT_WORKER_INTERVAL)
 
 
 def handle_business_connection(bc):
@@ -486,11 +723,18 @@ def handle_business_message(m):
         return
     g = ug.get("gift") or {}
     key = ug.get("owned_gift_id") or f"{m.get('business_connection_id')}:{chat_id}:{m.get('message_id')}"
-    credit_nft(key, sender, g.get("name") or g.get("base_name"), g.get("base_name"), g.get("number"), (g.get("model") or {}).get("name"))
+    mdl = g.get("model") or {}
+    stk = mdl.get("sticker") or {}
+    thumb = stk.get("thumbnail") or {}
+    # точная модель: название коллекции (base_name), название модели и её стикер (из него берём картинку/анимацию)
+    credit_nft(key, sender, g.get("name") or g.get("base_name"), g.get("base_name"), g.get("number"), mdl.get("name"),
+               {"gift_id": g.get("gift_id"), "file_id": stk.get("file_id"), "thumb_file_id": thumb.get("file_id")})
 
 
-def credit_nft(key, user_id, name, base, num, model):
-    """Записывает NFT на профиль игрока (один раз на ключ) и пишет ему в личку. Возвращает True, если зачислено."""
+def credit_nft(key, user_id, name, base, num, model, extra=None):
+    """Записывает подарок на профиль игрока (один раз на ключ) с точной коллекцией и моделью и пишет игроку в личку.
+    extra (необязательно): gift_id, model_id, file_id, thumb_file_id — идентификаторы Telegram; media, thumb — байты файла модели.
+    Возвращает True, если зачислено."""
     name = str(name or base or "NFT")[:80]
     base = str(base or name)[:80]
     try:
@@ -498,15 +742,26 @@ def credit_nft(key, user_id, name, base, num, model):
     except Exception:
         num = 0
     model = str(model or "")[:80]
+    extra = extra or {}
+    col, mod = _model_key(base, model)
+    # модель попадает в каталог; если её картинка и цена уже известны, подарок получает их сразу
+    media_id, thumb_id, price, price_ts = ensure_gift_model(col, mod, extra.get("gift_id"), extra.get("model_id"),
+                                                            extra.get("file_id"), extra.get("thumb_file_id"))
     with _db_lock:
         try:
-            db.execute("INSERT INTO nft_deposits VALUES(?,?,?,?,?,?,?)", (str(key)[:200], user_id, name, base, num, model, int(time.time())))
+            db.execute("INSERT INTO nft_deposits(dep_key,user_id,name,base_name,num,model,ts,collection_name,model_name,media_url,price,price_ts) "
+                       "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (str(key)[:200], user_id, name, base, num, model, int(time.time()), col, mod, media_path(media_id or thumb_id), price, price_ts))
             db.commit()
         except sqlite3.IntegrityError:
             return False  # этот подарок уже зачислен
-    print("NFT DEPOSIT:", user_id, name, num, flush=True)
+    print("NFT DEPOSIT:", user_id, name, num, "| модель:", mod or "-", flush=True)
+    if extra.get("media") or extra.get("thumb"):
+        save_model_media(col, mod, extra.get("media"), extra.get("thumb"))
+    elif (extra.get("file_id") or extra.get("thumb_file_id")) and not (media_id and thumb_id):
+        threading.Thread(target=fetch_model_media, args=(col, mod), daemon=True).start()  # не задерживаем зачисление
     try:
-        tg_api("sendMessage", {"chat_id": user_id, "text": f"🎁 NFT получен: {base} #{num}. Он уже в вашем профиле в приложении.",
+        tg_api("sendMessage", {"chat_id": user_id, "text": f"🎁 NFT получен: {base}" + (f" · {mod}" if mod else "") + f" #{num}. Он уже в вашем профиле в приложении.",
                                "reply_markup": {"inline_keyboard": [[{"text": "Открыть", "web_app": {"url": APP_URL}}]]}})
     except Exception as e:
         print("nft notify error:", repr(e), flush=True)
@@ -813,7 +1068,28 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urllib.parse.urlparse(self.path)
         if url.path == "/health":
-            return self._send(200, {"ok": True, "sub": SUB_DIAG["status"], "sub_detail": SUB_DIAG["detail"]})
+            return self._send(200, {"ok": True, "sub": SUB_DIAG["status"], "sub_detail": SUB_DIAG["detail"], "gifts": gift_stats()})
+        # Файл модели подарка (анимация Lottie или картинка). Публичный: в нём нет данных игроков, а файл не меняется после записи.
+        mm = re.fullmatch(r"/api/gift-media/(\d{1,12})", url.path)
+        if mm:
+            with _db_lock:
+                row = db.execute("SELECT ctype,data FROM gift_media WHERE id=?", (int(mm.group(1)),)).fetchone()
+            if not row:
+                return self._send(404, {"error": "not found"})
+            body = bytes(row[1])
+            self.send_response(200)
+            self.send_header("Content-Type", row[0])
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "public, max-age=604800, immutable")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if url.path == "/api/userbot/gifts":  # какие модели оценить (для юзербота, по общему секрету)
+            if not self._userbot_ok():
+                return self._send(403, {"error": "forbidden"})
+            return self._send(200, {"pairs": gift_pairs()})
         # Публичные данные честной игры: якоря цепочек, раскрытые раунды и точный код проверки, который работает на сервере.
         if url.path == "/api/fair/info":
             return self._send(200, fair_info())
@@ -832,26 +1108,52 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send(404, {"error": "not found"})
 
+    def _userbot_ok(self):
+        """Запросы юзербота защищены общим секретом USERBOT_SECRET в заголовке."""
+        secret = os.environ.get("USERBOT_SECRET", "")
+        got = self.headers.get("X-Userbot-Secret", "")
+        return bool(secret) and hmac.compare_digest(secret.encode(), got.encode())
+
     def do_POST(self):
         try:
             n = int(self.headers.get("Content-Length", "0"))
+        except Exception:
+            return self._send(400, {"error": "bad json"})
+        if n > 4_000_000:  # самый большой нормальный запрос: депозит юзербота с файлом модели (~200 КБ)
+            return self._send(413, {"error": "too large"})
+        try:
             body = json.loads(self.rfile.read(n) or b"{}")
         except Exception:
             return self._send(400, {"error": "bad json"})
         if self.path == "/api/userbot/nft":
-            # Приём NFT от юзербота (аккаунт без Premium). Защита: общий секрет USERBOT_SECRET в заголовке.
-            secret = os.environ.get("USERBOT_SECRET", "")
-            got = self.headers.get("X-Userbot-Secret", "")
-            if not secret or not hmac.compare_digest(secret.encode(), got.encode()):
+            # Приём NFT от юзербота (аккаунт без Premium): коллекция, точная модель и файл модели (base64).
+            if not self._userbot_ok():
                 return self._send(403, {"error": "forbidden"})
+
+            def b64(s):
+                try:
+                    return base64.b64decode(s) if s and len(s) <= 3 * MEDIA_MAX else None
+                except Exception:
+                    return None
             try:
                 uid = int(body["user_id"])
-                credited = credit_nft(body["key"], uid, body.get("name"), body.get("base"), body.get("num"), body.get("model"))
+                extra = {"gift_id": body.get("gift_id"), "model_id": body.get("model_doc_id"),
+                         "media": b64(body.get("media_b64")), "thumb": b64(body.get("thumb_b64"))}
+                credited = credit_nft(body["key"], uid, body.get("name"), body.get("base") or body.get("collection_name"),
+                                      body.get("num"), body.get("model") or body.get("model_name"), extra)
             except Exception:
                 return self._send(400, {"error": "bad payload"})
             if body.get("account"):
                 kv_set("biz_username", str(body["account"])[:64])
             return self._send(200, {"credited": credited})
+
+        if self.path == "/api/userbot/prices":
+            # Флоры (минимальные цены маркета) от юзербота: обновляют price у всех подарков этих моделей в базе.
+            if not self._userbot_ok():
+                return self._send(403, {"error": "forbidden"})
+            updated = apply_prices(body.get("prices"))
+            print("GIFT PRICES: обновлено моделей:", updated, flush=True)
+            return self._send(200, {"updated": updated})
 
         init_data = body.get("initData") or self.headers.get("X-Init-Data", "")
         user_id, reason = check_init_data(init_data)
@@ -1170,6 +1472,7 @@ if __name__ == "__main__":
     fair_init()
     threading.Thread(target=poll_loop, daemon=True).start()
     threading.Thread(target=sub_diagnose, daemon=True).start()
+    threading.Thread(target=gift_worker, daemon=True).start()
     try:
         me = tg_api("getMe")
         print("BOT OK:", me.get("result", {}).get("username"), flush=True)
